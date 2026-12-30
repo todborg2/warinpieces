@@ -288,3 +288,81 @@ end
     end
   end
 end
+
+RSpec.describe BuzzsproutSpike, '#go_live_check' do
+  let(:start) { Time.utc(2026, 12, 30, 12, 0, 30) }
+  let(:io) { StringIO.new }
+
+  # The clock moves forward 30 seconds on every read.
+  def spike(api_responses, feed_bodies: nil, timeout: 900)
+    ticks = 0
+    clock = -> { start + (30 * (ticks += 1) - 30) }
+    t = FakeTransport.new(*api_responses)
+    feed = feed_bodies && FakeTransport.new(*feed_bodies.map { |b| ok(b) })
+    client = Buzzsprout::Client.new(token: TOKEN, podcast_id: '42', transport: t, sleeper: ->(_) {})
+    s = described_class.new(client: client, io: io, feed: (feed && 'https://feed.test/x'), transport: feed || FakeTransport.new,
+                            clock: clock, sleeper: ->(_) {})
+    [s, t, timeout]
+  end
+
+  let(:title) { 'Spike' }
+
+  def ep(published_at, private: false)
+    ok({ 'id' => 9, 'title' => title, 'private' => private, 'published_at' => published_at })
+  end
+
+it 'schedules on a minute boundary 3 minutes ahead, then reports when it publishes' do
+  # The clock starts at 12:00:30, so the target is 12:03:00 and the sixth poll (12:03:30) is past it.
+  at = '2026-12-30T07:03:00-05:00'
+  responses = [ep('2026-12-30T07:00:00-05:00', private: true), ep(at)] + Array.new(6) { ep(at) }
+  feeds = Array.new(5) { '<item/>' } + ['<item>Spike</item>']
+  s, t, = spike(responses, feed_bodies: feeds)
+  s.go_live_check(9)
+  expect(JSON.parse(t.requests[1][:body])).to eq('private' => false, 'published_at' => '2026-12-30T12:03:00Z')
+  expect(io.string).to include('T-120s  status scheduled, in RSS feed: false')
+  expect(io.string).to include('T+30s  status published, in RSS feed: true')
+end
+
+  it 'only prints when the state changes' do
+    responses = [ep('x', private: true), ep('2026-12-30T07:03:00-05:00')] + Array.new(2) { ep('2026-12-30T07:03:00-05:00') } + [ep('2026-12-30T07:00:00-05:00')]
+    s, = spike(responses)
+    s.go_live_check(9)
+    expect(io.string.scan('status scheduled').length).to eq 1
+    expect(io.string.scan('status published').length).to eq 1
+  end
+
+  it 'finishes on published when there is no feed to check' do
+    s, = spike([ep('x', private: true), ep('2026-12-30T07:00:00-05:00'), ep('2026-12-30T07:00:00-05:00')])
+    expect(s.go_live_check(9)).to eq ['published', nil]
+  end
+
+  it 'raises when the episode is still not live after the timeout' do
+    never = Array.new(40) { ep('2027-01-01T00:00:00Z') }
+    s, = spike([ep('x', private: true)] + never)
+    expect { s.go_live_check(9, timeout: 60) }.to raise_error(Buzzsprout::Error, /not live 60 seconds/)
+  end
+end
+
+RSpec.describe BuzzsproutSpike, '#publish_new' do
+  let(:io) { StringIO.new }
+  let(:audio) { File.join(Dir.mktmpdir, 'a.mp3').tap { |p| File.write(p, 'x' * 10) } }
+
+  it 'creates with the given title and description, uploads, then schedules and watches' do
+    ticks = 0
+    clock = -> { Time.utc(2026, 12, 30, 12, 0, 0) + (60 * (ticks += 1)) }
+    live = ok({ 'id' => 9, 'title' => 'Plain title', 'private' => false, 'published_at' => '2026-12-30T07:01:00-05:00' })
+    t = FakeTransport.new(
+      ok({ 'id' => 9 }, code: 201),
+      ok({ 'upload' => { 'id' => 'u1', 'multipart' => false, 'upload_url' => 'https://up.test/x' } }, code: 201),
+      ok('', code: 200), ok({ 'id' => 9 }),
+      ok({ 'id' => 9, 'duration' => 31 }),
+      live, live, live
+    )
+    client = Buzzsprout::Client.new(token: TOKEN, podcast_id: '42', transport: t, sleeper: ->(_) {})
+    s = described_class.new(client: client, io: io, clock: clock, sleeper: ->(_) {})
+    expect(s.publish_new(title: 'Plain title', description: 'Plain description', audio_path: audio)).to eq 9
+    expect(JSON.parse(t.requests[0][:body])).to eq('title' => 'Plain title', 'description' => 'Plain description', 'private' => true)
+    expect(io.string).to include('duration 31 seconds after processing')
+    expect(t.requests.map { |r| r[:method] }).to include(:patch)
+  end
+end

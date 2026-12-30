@@ -4,6 +4,9 @@
 # Spike for issue #1: can the Buzzsprout API upload and schedule an episode?
 #
 #   ruby buzzsprout_spike.rb                 reads only: podcasts, episode list, RSS feed
+#   ruby buzzsprout_spike.rb --go-live ID    schedules episode ID 3 minutes ahead and watches it publish
+#   ruby buzzsprout_spike.rb --publish-new --title T --description D --audio PATH
+#                                            creates, uploads, schedules 3 minutes ahead, watches it go live
 #   ruby buzzsprout_spike.rb --write         also creates a private test episode, uploads audio,
 #                                            schedules it, inspects it, then makes it private again
 #
@@ -74,7 +77,48 @@ class BuzzsproutSpike
     ep['id']
   end
 
+  # Creates a private episode with the given title and description, uploads the audio, waits for
+  # processing, then schedules it a few minutes ahead and watches it go live.
+  def publish_new(title:, description:, audio_path:, minutes: 3, timeout: 900)
+    section 'Create a private episode and upload audio'
+    ep = @client.create_episode(title: title, description: description, private: true)
+    say "  id #{ep['id']}"
+    upload(ep['id'], audio_path)
+    say "  duration #{wait_for_duration(ep['id'])['duration']} seconds after processing"
+    go_live_check(ep['id'], minutes: minutes, timeout: timeout)
+    ep['id']
+  end
+
+  # Schedules an existing test episode a few minutes ahead and watches until it is published.
+  # Prints one line each time the status or the feed changes, with seconds since the scheduled time.
+  def go_live_check(episode_id, minutes: 3, timeout: 900, interval: 20)
+    title = @client.episode(episode_id).fetch('title')
+    start = @clock.call
+    at = Time.at(((start.to_i + (minutes * 60)) / 60) * 60).utc
+    section "Schedule episode #{episode_id} for #{at.iso8601} and watch it go live"
+    @client.update_episode(episode_id, private: false, published_at: at.iso8601)
+    last = nil
+    loop do
+      now = @clock.call
+      state = [Buzzsprout.status_of(@client.episode(episode_id), now: now), in_feed?(title)]
+      if state != last
+        say "  T#{format('%+d', (now - at).round)}s  status #{state[0]}, in RSS feed: #{state[1].inspect}"
+        last = state
+      end
+      return state if state[0] == 'published' && state[1] != false
+      raise Buzzsprout::Error, "not live #{timeout} seconds after scheduling" if now - start > timeout
+
+      @sleeper.call(interval)
+    end
+  end
+
   private
+
+  def in_feed?(title)
+    return nil unless @feed
+
+    @transport.request(:get, @feed, headers: { 'User-Agent' => Buzzsprout::USER_AGENT }).body.include?(title)
+  end
 
   def upload(episode_id, path)
     type = AUDIO_TYPES.fetch(File.extname(path).downcase) { raise Buzzsprout::Error, "unsupported audio type: #{path}" }
@@ -120,10 +164,16 @@ class BuzzsproutSpike
 end
 
 if $PROGRAM_NAME == __FILE__
+  $stdout.sync = true
   options = { write: false, audio: File.join(__dir__, 'audio', '1.2.16.mp3') }
   OptionParser.new do |o|
     o.banner = 'Usage: buzzsprout_spike.rb [--write] [--audio PATH]'
     o.on('--write', 'create, upload, schedule and unschedule a test episode') { options[:write] = true }
+    o.on('--go-live ID', Integer, 'schedule episode ID 3 minutes ahead and watch it publish') { |v| options[:go_live] = v }
+    o.on('--publish-new', 'create an episode from --title, --description and --audio, schedule it 3 minutes ahead, watch it go live') { options[:publish_new] = true }
+    o.on('--timeout SECONDS', Integer, 'how long to watch for the feed (default 900)') { |v| options[:timeout] = v }
+    o.on('--title TEXT') { |v| options[:title] = v }
+    o.on('--description TEXT') { |v| options[:description] = v }
     o.on('--audio PATH', 'audio file to upload (.mp3 or .m4a)') { |v| options[:audio] = v }
   end.parse!
 
@@ -133,6 +183,11 @@ if $PROGRAM_NAME == __FILE__
     spike = BuzzsproutSpike.new(client: client, feed: (bundle.fetch('RSS_FEED') if bundle.key?('RSS_FEED')))
     spike.read_checks
     spike.write_checks(options[:audio]) if options[:write]
+    spike.go_live_check(options[:go_live], timeout: options.fetch(:timeout, 900)) if options[:go_live]
+    if options[:publish_new]
+      spike.publish_new(title: options.fetch(:title), description: options.fetch(:description), audio_path: options[:audio],
+                         timeout: options.fetch(:timeout, 900))
+    end
   rescue Buzzsprout::Error => e
     warn "buzzsprout_spike: #{e.message}"
     exit 1
