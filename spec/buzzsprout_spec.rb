@@ -65,7 +65,9 @@ end
 RSpec.describe Buzzsprout::Client do
   def client(*responses)
     transport = FakeTransport.new(*responses)
-    [described_class.new(token: TOKEN, podcast_id: '42', transport: transport, sleeper: ->(_) {}), transport]
+    tick = 0.0
+    [described_class.new(token: TOKEN, podcast_id: '42', transport: transport, sleeper: ->(_) {},
+                         monotonic: -> { tick += 100 }), transport]
   end
 
   it 'sends the token, user agent and accept headers' do
@@ -130,7 +132,9 @@ RSpec.describe Buzzsprout::Client do
   it 'retries a 429 and then succeeds' do
     sleeps = []
     t = FakeTransport.new(ok({ 'error' => 'slow' }, code: 429), ok([]))
-    c = described_class.new(token: TOKEN, podcast_id: '42', transport: t, sleeper: ->(s) { sleeps << s })
+    tick = 0.0
+    c = described_class.new(token: TOKEN, podcast_id: '42', transport: t, sleeper: ->(s) { sleeps << s },
+                            monotonic: -> { tick += 100 })
     expect(c.podcasts).to eq []
     expect(t.requests.length).to eq 2
     expect(sleeps).to eq [10]
@@ -156,6 +160,62 @@ RSpec.describe Buzzsprout::Client do
   it 'reports non-JSON bodies without including them' do
     c, = client(ok('<html>nope</html>'))
     expect { c.podcasts }.to raise_error(Buzzsprout::Error, /non-JSON/)
+  end
+end
+
+RSpec.describe Buzzsprout::Client, 'rate limiting' do
+  # A fake clock that only moves when the client sleeps or the test advances it.
+  let(:now) { [100.0] }
+  let(:sleeps) { [] }
+  let(:sleeper) { ->(s) { sleeps << s; now[0] += s } }
+
+  def client(transport, interval: 2.0)
+    described_class.new(token: TOKEN, podcast_id: '42', transport: transport, sleeper: sleeper,
+                        min_interval: interval, monotonic: -> { now[0] })
+  end
+
+  it 'does not wait before the first request' do
+    client(FakeTransport.new(ok([]))).podcasts
+    expect(sleeps).to be_empty
+  end
+
+  it 'spaces back to back requests by the minimum interval' do
+    c = client(FakeTransport.new(ok([]), ok([]), ok([])))
+    3.times { c.podcasts }
+    expect(sleeps).to eq [2.0, 2.0]
+  end
+
+  it 'waits only for the time that has not already passed' do
+    c = client(FakeTransport.new(ok([]), ok([])))
+    c.podcasts
+    now[0] += 1.5
+    c.podcasts
+    expect(sleeps).to eq [0.5]
+  end
+
+  it 'does not wait when enough time has passed' do
+    c = client(FakeTransport.new(ok([]), ok([])))
+    c.podcasts
+    now[0] += 5
+    c.podcasts
+    expect(sleeps).to be_empty
+  end
+
+it 'adds no extra wait after a 429 backoff that is already longer than the interval' do
+  c = client(FakeTransport.new(ok('x', code: 429), ok([])))
+  c.podcasts
+  expect(sleeps).to eq [10]
+end
+
+  it 'does not throttle the file PUT to the upload host' do
+    c = client(FakeTransport.new(ok([]), ok('', code: 200)))
+    c.podcasts
+    c.put_file('https://up.test/x', '/tmp/a.mp3')
+    expect(sleeps).to be_empty
+  end
+
+  it 'keeps the default under half of the documented 60 per minute' do
+    expect(Buzzsprout::Client::MIN_INTERVAL).to be >= 2.0
   end
 end
 

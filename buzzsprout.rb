@@ -80,12 +80,19 @@ module Buzzsprout
 
   class Client
     RETRIES = 3
+    # Buzzsprout documents 60 requests per minute per endpoint group. One request every 2 seconds
+    # is 30 per minute, half of that, which is polite and plenty for a few calls per episode.
+    MIN_INTERVAL = 2.0
 
-    def initialize(token:, podcast_id:, transport: Transport.new, sleeper: ->(s) { sleep s })
+    def initialize(token:, podcast_id:, transport: Transport.new, sleeper: ->(s) { sleep s },
+                   min_interval: MIN_INTERVAL, monotonic: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) })
       @token = token
       @podcast_id = podcast_id
       @transport = transport
       @sleeper = sleeper
+      @min_interval = min_interval
+      @monotonic = monotonic
+      @last_request_at = nil
     end
 
     def podcasts
@@ -147,7 +154,21 @@ module Buzzsprout
         headers['Content-Type'] = 'application/json; charset=utf-8'
         body = JSON.generate(body)
       end
+      throttle
       @transport.request(method, BASE + path, headers: headers, body: body)
+    end
+
+    # Waits so that Buzzsprout API requests start at least @min_interval seconds apart.
+    def throttle
+      now = @monotonic.call
+      if @last_request_at
+        wait = @min_interval - (now - @last_request_at)
+        if wait.positive?
+          @sleeper.call(wait)
+          now += wait
+        end
+      end
+      @last_request_at = now
     end
 
     def with_retries
