@@ -53,12 +53,14 @@ RSpec.describe 'seed_issues.rb' do
     end
   end
 
-  def run_with(manifest, client, create:, limit: 1000)
+  def run_with(manifest, client, create:, limit: 1000, sleeps: [])
     out = StringIO.new
+    pacer = SeedIssues::Pacer.new(out, min: 120, max: 600, limit: limit, rng: Random.new(1),
+                                       sleeper: ->(seconds) { sleeps << seconds })
     Dir.mktmpdir do |dir|
       path = File.join(dir, 'm.yml')
       File.write(path, YAML.dump(manifest))
-      result = SeedIssues.run(manifest_path: path, repo: 'o/r', create: create, out: out, client: client, pause: 0, limit: limit)
+      result = SeedIssues.run(manifest_path: path, repo: 'o/r', create: create, out: out, client: client, limit: limit, pacer: pacer)
       [result, out.string]
     end
   end
@@ -223,6 +225,30 @@ it 'stops after the write limit, then finishes on a re-run' do
 
   expect(again.created.map { |_, title, _| title }).to eq(%w[Decide Extra Roadmap])
   expect(second).not_to include('Write limit')
+end
+
+it 'sleeps 120 to 600 seconds between writes, announces each delay, and does not sleep after the last' do
+  sleeps = []
+  client = FakeClient.new
+
+  _ok, output = run_with(manifest, client, create: true, sleeps: sleeps)
+
+  writes = client.created.size + client.updated.size + client.commented.size
+  expect(sleeps.size).to eq(writes - 1)
+  expect(sleeps).to all(be_between(120, 600))
+  expect(sleeps.uniq.size).to be > 1
+  expect(sleeps).to all(be_a(Float))
+  expect(sleeps.any? { |n| n != n.round }).to be(true)
+  sleeps.each { |n| expect(output).to match(/Next write in #{format('%.1f', n)}s, at about \d\d:\d\d:\d\d/) }
+  expect(output.scan('Next write in').size).to eq(sleeps.size)
+end
+
+it 'does not sleep in a dry run' do
+  sleeps = []
+
+  run_with(manifest, FakeClient.new, create: false, sleeps: sleeps)
+
+  expect(sleeps).to be_empty
 end
 
 it 'does not mention the limit when everything fits' do
