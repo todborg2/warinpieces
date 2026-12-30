@@ -30,20 +30,47 @@ RSpec.describe 'seed_issues.rb' do
       @created = []
       @updated = {}
       @commented = []
+      @issue_labels = {}
+      @made_labels = []
+      @repo_labels = []
       @next = (existing.map { |i| i['number'] }.max || 0) + 1
     end
 
+    attr_accessor :hidden, :suspended
+    attr_reader :issue_labels, :made_labels
+
     def issues = @existing
 
-    def create(title, body)
+    def create(title, body, labels = [])
       number = @next
       @next += 1
       @created << [number, title, body]
+      @issue_labels[number] = labels
       number
     end
 
     def update(number, body)
       @updated[number] = body
+    end
+
+    # What an anonymous reader sees. Nil when the account's issues are hidden.
+    def public_issue(number)
+      return nil if hidden
+
+      made = @created.find { |n, _, _| n == number }
+      body = @updated[number] || (made && made[2])
+      body ? { 'number' => number, 'body' => body } : { 'number' => number, 'body' => '' }
+    end
+
+    def label_names = @repo_labels
+
+    def create_label(name, color)
+      @made_labels << [name, color]
+      @repo_labels << name
+    end
+
+    def account_active!
+      raise SeedIssues::Suspected, 'GitHub reports the account is suspended' if suspended
     end
 
     def comment_bodies(number) = @comments.fetch(number, [])
@@ -53,14 +80,15 @@ RSpec.describe 'seed_issues.rb' do
     end
   end
 
-  def run_with(manifest, client, create:, limit: 1000, sleeps: [])
+  def run_with(manifest, client, create:, limit: 1000, sleeps: [], checks: [], comments: true, labels: false)
     out = StringIO.new
+    verifier = SeedIssues::Verifier.new(out, client, rng: Random.new(2), sleeper: ->(seconds) { checks << seconds })
     pacer = SeedIssues::Pacer.new(out, min: 120, max: 600, limit: limit, rng: Random.new(1),
                                        sleeper: ->(seconds) { sleeps << seconds })
     Dir.mktmpdir do |dir|
       path = File.join(dir, 'm.yml')
       File.write(path, YAML.dump(manifest))
-      result = SeedIssues.run(manifest_path: path, repo: 'o/r', create: create, out: out, client: client, limit: limit, pacer: pacer)
+      result = SeedIssues.run(manifest_path: path, repo: 'o/r', create: create, out: out, client: client, limit: limit, pacer: pacer, verifier: verifier, comments: comments, labels: labels)
       [result, out.string]
     end
   end
@@ -249,6 +277,119 @@ it 'does not sleep in a dry run' do
   run_with(manifest, FakeClient.new, create: false, sleeps: sleeps)
 
   expect(sleeps).to be_empty
+end
+
+it 'creates issues in the manifest order, then the rest in the default order' do
+  manifest['order'] = %w[d1 x1]
+  client = FakeClient.new
+
+  run_with(manifest, client, create: true)
+
+  expect(client.created.map { |_, title, _| title }).to eq(['Decide', 'Extra', 'Spike', 'Epic 1', 'Task 1', 'Roadmap'])
+end
+
+it 'reports unknown and repeated keys in the order list' do
+  manifest['order'] = %w[d1 nope d1]
+
+  ok, output = run_with(manifest, FakeClient.new, create: true)
+
+  expect(ok).to be(false)
+  expect(output).to include('order lists unknown key nope').and include('order lists d1 twice')
+end
+
+it 'edits an epic as soon as its last task exists' do
+  client = FakeClient.new
+
+  run_with(manifest, client, create: true, limit: 4)
+
+  expect(client.created.map { |_, title, _| title }).to eq(%w[Spike Epic\ 1 Task\ 1])
+  expect(client.updated.keys).to eq([2])
+  expect(client.updated[2]).to include('- [ ] #3 Task 1').and include('- [ ] #1 Spike')
+end
+
+it 'reads each write back anonymously after 2 to 8 seconds' do
+  checks = []
+  client = FakeClient.new
+
+  _ok, output = run_with(manifest, client, create: true, checks: checks)
+
+  writes = client.created.size + client.updated.size + client.commented.size
+  expect(checks.size).to eq(writes)
+  expect(checks).to all(be_between(2.0, 8.0))
+  expect(output.scan('is visible').size).to eq(writes)
+end
+
+it 'stops with Suspected when a created issue is not visible, after looking twice' do
+  checks = []
+  client = FakeClient.new
+  client.hidden = true
+
+  expect { run_with(manifest, client, create: true, checks: checks) }
+    .to raise_error(SeedIssues::Suspected, /not visible to anonymous readers/)
+
+  expect(client.created.size).to eq(1)
+  expect(checks.size).to eq(2)
+end
+
+it 'stops with Suspected when GitHub says the account is suspended' do
+  client = FakeClient.new
+  client.suspended = true
+
+  expect { run_with(manifest, client, create: true) }.to raise_error(SeedIssues::Suspected, /suspended/)
+
+  expect(client.created.size).to eq(1)
+end
+
+it 'does not read anything back in a dry run' do
+  checks = []
+
+  run_with(manifest, FakeClient.new, create: false, checks: checks)
+
+  expect(checks).to be_empty
+end
+
+it 'skips the comments with comments: false' do
+  client = FakeClient.new
+
+  _ok, output = run_with(manifest, client, create: true, comments: false)
+
+  expect(client.commented).to be_empty
+  expect(output).not_to include('Commented on')
+end
+
+it 'creates the labels it needs and puts them on each issue with labels: true' do
+  client = FakeClient.new
+
+  run_with(manifest, client, create: true, labels: true)
+
+  names = client.made_labels.map(&:first)
+  expect(names).to match_array(%w[epic task spike decision extra roadmap])
+  expect(client.made_labels.map(&:last)).to all(match(/\A\h{6}\z/))
+  titles = client.created.to_h { |n, title, _| [title, client.issue_labels[n]] }
+  expect(titles['Spike']).to eq(['spike'])
+  expect(titles['Task 1']).to eq(['task'])
+  expect(titles['Epic 1']).to eq(['epic'])
+  expect(titles['Decide']).to eq(['decision'])
+  expect(titles['Roadmap']).to eq(['roadmap'])
+end
+
+it 'skips labels that already exist and adds nothing without labels: true' do
+  client = FakeClient.new
+  run_with(manifest, client, create: true)
+  expect(client.made_labels).to be_empty
+  expect(client.issue_labels.values).to all(be_empty)
+
+  later = FakeClient.new
+  later.create_label('task', '0e8a16')
+  run_with(manifest, later, create: true, labels: true)
+  expect(later.made_labels.map(&:first).count('task')).to eq(1)
+end
+
+describe '.epic_label' do
+  it 'turns an epic title into epic-N and ignores other titles' do
+    expect(SeedIssues.epic_label('[Epic 3] Metadata generation')).to eq('epic-3')
+    expect(SeedIssues.epic_label('Plain title')).to be_nil
+  end
 end
 
 it 'does not mention the limit when everything fits' do

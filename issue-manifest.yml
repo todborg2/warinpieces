@@ -2,6 +2,72 @@
 # {{key}} in a body becomes #NUMBER once that issue exists.
 # Titles carry the grouping because labels need write access to upstream.
 
+# Creation order. Urgent items (the spike and the decisions that block work)
+# are mixed with items anyone can start today. Each epic is created just before
+# its first task and is edited once its last task exists. Keys not listed here
+# follow in the default order.
+order:
+  - spike
+  - d_build
+  - t_curl_upload
+  - d_distribution
+  - x_missing_audio
+  - d_data
+  - t_hello_cable
+  - d_format
+  - t_denoise_research
+  - x_survey
+  - d_published
+  - x_ch3_audit
+  - d_repo
+  - e0
+  - t_xcode
+  - t_hello_wireless
+  - e1
+  - t_next_sentence
+  - t_todays_sentence
+  - t_parse_text
+  - t_sync_data
+  - t_published_state
+  - t_load_config
+  - e3
+  - x_golden
+  - t_credit
+  - t_title
+  - t_template
+  - t_filename
+  - t_reader_picker
+  - e4
+  - t_keychain
+  - t_upload_client
+  - t_one_per_day
+  - e6
+  - t_selfhost
+  - t_schedule
+  - e2
+  - t_display
+  - t_record
+  - t_ahead_behind
+  - t_takes
+  - t_pick_take
+  - t_trim
+  - t_denoise
+  - t_loudness
+  - t_export
+  - t_split_banked
+  - e5
+  - t_review
+  - t_errors
+  - t_resume
+  - t_flow
+  - t_git_push
+  - t_onboard
+  - t_fediverse
+  - x_ci
+  - x_config
+  - x_host
+  - roadmap
+
 umbrella:
   key: roadmap
   title: "[Roadmap] A Dream of Automation"
