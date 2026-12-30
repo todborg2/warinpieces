@@ -3,14 +3,17 @@
 
 # seed_issues.rb: create GitHub issues from a manifest, idempotently.
 # Usage: ruby seed_issues.rb [--manifest FILE] [--repo OWNER/NAME] [--create]
+#                           [--max N] [--pause SECONDS]
 #
 # Without --create it is a dry run: it reads the repo's existing issues and
 # prints every issue it would create, with estimated numbers, and writes
 # nothing. With --create it opens the issues and then edits each epic and the
 # umbrella issue to add a task list linking its children.
 #
-# An issue whose title already exists is not created again, so a re-run only
-# fills in what is missing. Issue bodies may refer to other manifest entries
+# Every write (create, edit or comment) counts against a per-run limit of
+# --max, and the script sleeps --pause seconds after each one. When the limit
+# is reached it stops and says so. An issue whose title already exists is not
+# created again, so a re-run only fills in what is missing. Issue bodies may refer to other manifest entries
 # as {{key}}, which becomes #NUMBER once that issue exists.
 #
 # It uses only what a public contributor can do: open issues, comment, and
@@ -27,7 +30,8 @@ module SeedIssues
   DEFAULT_MANIFEST = 'issue-manifest.yml'
   PENDING = '(link pending)'
   REF = /\{\{(\w+)\}\}/
-  PAUSE_SECONDS = 1.5
+  PAUSE_SECONDS = 5.0
+  MAX_WRITES = 10
 
   Item = Struct.new(:key, :kind, :title, :body, :children, keyword_init: true)
 
@@ -105,6 +109,30 @@ module SeedIssues
 
   class GhError < StandardError; end
 
+  # Counts the writes a run may still make. take returns false once the limit
+  # is spent and remembers that it refused something.
+  class Budget
+    attr_reader :limit
+
+    def initialize(limit)
+      @limit = limit
+      @used = 0
+      @refused = false
+    end
+
+    def take
+      if @used >= @limit
+        @refused = true
+        return false
+      end
+
+      @used += 1
+      true
+    end
+
+    def refused? = @refused
+  end
+
   # Thin wrapper around `gh api`. Arguments are passed as an array, so nothing
   # goes through a shell.
   class Client
@@ -146,7 +174,8 @@ module SeedIssues
     end
   end
 
-  def run(manifest_path:, repo:, create:, out: $stdout, client: Client.new(repo), pause: PAUSE_SECONDS)
+  def run(manifest_path:, repo:, create:, out: $stdout, client: Client.new(repo), pause: PAUSE_SECONDS,
+          limit: MAX_WRITES)
     manifest = load_manifest(manifest_path)
     all = items(manifest)
     problems = validate(all)
@@ -163,6 +192,7 @@ module SeedIssues
     next_number = (existing.map { |i| i['number'] }.max || 0) + 1
     numbers = {}
     created = []
+    budget = Budget.new(limit)
     sent_bodies = {}
 
     out.puts(create ? "[*] Creating issues in #{repo}" : "[*] Dry run for #{repo}. Nothing is written. Numbers are estimates.")
@@ -175,6 +205,8 @@ module SeedIssues
       end
 
       if create
+        break unless budget.take
+
         sent_bodies[item.key] = resolve(item.body.rstrip, numbers)
         number = client.create(item.title, sent_bodies[item.key])
         sleep(pause)
@@ -193,7 +225,10 @@ module SeedIssues
         current = sent_bodies[item.key] || by_title.dig(item.title, 'body').to_s
         next if current.strip == wanted.strip
 
-        number = numbers.fetch(item.key)
+        number = numbers[item.key]
+        next unless number
+        break unless budget.take
+
         begin
           client.update(number, wanted)
           sleep(pause)
@@ -208,20 +243,21 @@ module SeedIssues
       end
     end
 
-    post_comments(manifest.fetch('comments', []), client, create, out, pause, numbers)
+    post_comments(manifest.fetch('comments', []), client, create, out, pause, numbers, budget)
     print_human_todo(manifest.fetch('human_todo', []), out)
+    out.puts "\n[-] Write limit of #{limit} reached. Run it again to continue." if budget.refused?
     out.puts "\n[*] #{created.size} issue(s) #{create ? 'created' : 'would be created'}, #{all.size - created.size} already existed"
     true
   end
 
-  def post_comments(comments, client, create, out, pause, numbers)
+  def post_comments(comments, client, create, out, pause, numbers, budget)
     comments.each do |entry|
       number = entry.fetch('issue')
       body = resolve(entry.fetch('body').rstrip, numbers)
       if create
         if client.comment_bodies(number).include?(body)
           out.puts "[=] Comment already on ##{number}"
-        else
+        elsif budget.take
           client.comment(number, body)
           sleep(pause)
           out.puts "[+] Commented on ##{number}"
@@ -244,18 +280,25 @@ if __FILE__ == $PROGRAM_NAME
   manifest = SeedIssues::DEFAULT_MANIFEST
   repo = SeedIssues::DEFAULT_REPO
   create = false
+  limit = SeedIssues::MAX_WRITES
+  pause = SeedIssues::PAUSE_SECONDS
 
   OptionParser.new do |opts|
-    opts.banner = 'Usage: ruby seed_issues.rb [--manifest FILE] [--repo OWNER/NAME] [--create]'
+    opts.banner = 'Usage: ruby seed_issues.rb [--manifest FILE] [--repo OWNER/NAME] [--create]
+                                      [--max N] [--pause SECONDS]'
     opts.on('--manifest FILE', "Manifest to read (default #{SeedIssues::DEFAULT_MANIFEST})") { |f| manifest = f }
     opts.on('--repo OWNER/NAME', "Repository (default #{SeedIssues::DEFAULT_REPO})") { |r| repo = r }
     opts.on('--create', 'Create the issues. Without it, only print what would happen') { create = true }
+    opts.on('--max N', Integer, "Most writes per run (default #{SeedIssues::MAX_WRITES})") { |n| limit = n }
+    opts.on('--pause SECONDS', Float, "Sleep after each write (default #{SeedIssues::PAUSE_SECONDS})") { |p| pause = p }
   end.parse!
 
   abort "No such manifest: #{manifest}" unless File.exist?(manifest)
+  abort '--max must be at least 1' if limit < 1
+  abort '--pause must not be negative' if pause.negative?
 
   begin
-    exit(SeedIssues.run(manifest_path: manifest, repo: repo, create: create) ? 0 : 1)
+    exit(SeedIssues.run(manifest_path: manifest, repo: repo, create: create, pause: pause, limit: limit) ? 0 : 1)
   rescue SeedIssues::GhError => e
     abort e.message
   end

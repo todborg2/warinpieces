@@ -53,12 +53,12 @@ RSpec.describe 'seed_issues.rb' do
     end
   end
 
-  def run_with(manifest, client, create:)
+  def run_with(manifest, client, create:, limit: 1000)
     out = StringIO.new
     Dir.mktmpdir do |dir|
       path = File.join(dir, 'm.yml')
       File.write(path, YAML.dump(manifest))
-      result = SeedIssues.run(manifest_path: path, repo: 'o/r', create: create, out: out, client: client, pause: 0)
+      result = SeedIssues.run(manifest_path: path, repo: 'o/r', create: create, out: out, client: client, pause: 0, limit: limit)
       [result, out.string]
     end
   end
@@ -206,7 +206,32 @@ RSpec.describe 'seed_issues.rb' do
       expect(again.commented).to be_empty
     end
 
-    it 'stops and reports problems without writing when the manifest is invalid' do
+it 'stops after the write limit, then finishes on a re-run' do
+  client = FakeClient.new
+
+  ok, output = run_with(manifest, client, create: true, limit: 3)
+
+  expect(ok).to be(true)
+  expect(client.created.map { |_, title, _| title }).to eq(['Spike', 'Epic 1', 'Task 1'])
+  expect(client.updated).to be_empty
+  expect(client.commented).to be_empty
+  expect(output).to include('Write limit of 3 reached')
+
+  existing = client.created.map { |number, title, body| { 'number' => number, 'title' => title, 'body' => body } }
+  again = FakeClient.new(existing: existing)
+  _ok, second = run_with(manifest, again, create: true, limit: 1000)
+
+  expect(again.created.map { |_, title, _| title }).to eq(%w[Decide Extra Roadmap])
+  expect(second).not_to include('Write limit')
+end
+
+it 'does not mention the limit when everything fits' do
+  _ok, output = run_with(manifest, FakeClient.new, create: true, limit: 1000)
+
+  expect(output).not_to include('Write limit')
+end
+
+it 'stops and reports problems without writing when the manifest is invalid' do
       manifest['extras'] << { 'key' => 'x2', 'title' => 'Other', 'body' => 'See {{nope}}.' }
       client = FakeClient.new
 
